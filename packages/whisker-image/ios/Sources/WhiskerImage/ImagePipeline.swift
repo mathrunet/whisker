@@ -1,6 +1,7 @@
 // Loads images for `WhiskerImageView` on UIKit: Kingfisher downloads and keeps
 // the original bytes on disk, while decoding happens here, off the main
-// thread, at the size the view displays.
+// thread, at the size the view displays. Base64 `data:` sources are decoded
+// in-process and kept in memory only.
 
 #if canImport(UIKit)
 import Foundation
@@ -93,6 +94,19 @@ final class WhiskerImagePipeline {
     ) -> WhiskerImageTask {
         let task = WhiskerImageTask()
         work.async { [self] in
+            // `data:` sources decode in-process and never fall through to the
+            // downloader, which would persist the bytes in the disk cache.
+            if WhiskerDataURL.isDataURL(request.url.absoluteString) {
+                guard let data = WhiskerDataURL.decode(request.url.absoluteString) else {
+                    DispatchQueue.main.async {
+                        guard !task.cancelled else { return }
+                        completion(.failure(WhiskerImageError.undecodable), false)
+                    }
+                    return
+                }
+                finish(request, data: data, scale: scale, downloaded: false, task: task, completion)
+                return
+            }
             if let data = storedData(for: request) {
                 finish(request, data: data, scale: scale, downloaded: false, task: task, completion)
                 return
@@ -125,7 +139,7 @@ final class WhiskerImagePipeline {
     }
 
     func prefetch(urls: [URL], headers: [String: String]) {
-        for url in urls {
+        for url in urls where !WhiskerDataURL.isDataURL(url.absoluteString) {
             let request = WhiskerImageRequest(
                 url: url,
                 cacheKey: Self.cacheKey(for: url, headers: headers),

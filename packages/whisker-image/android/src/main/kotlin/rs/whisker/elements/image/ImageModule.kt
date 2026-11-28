@@ -40,6 +40,7 @@ class ImageModule : Module() {
                 }.getOrDefault(emptyMap())
                 val loader = coil.Coil.imageLoader(context)
                 for (url in urls) {
+                    if (DataUrl.isDataUrl(url)) continue
                     val request = coil.request.ImageRequest.Builder(context)
                         .data(url)
                         .apply {

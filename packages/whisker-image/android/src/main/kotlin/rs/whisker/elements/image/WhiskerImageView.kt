@@ -142,6 +142,42 @@ open class WhiskerImageView(context: WhiskerContext) : WhiskerUI<ImageView>(cont
             }
             return
         }
+        // `data:` bytes already live in the app: Coil loads the decoded
+        // array without its disk cache, so they are never written out.
+        if (DataUrl.isDataUrl(src)) {
+            val bytes = DataUrl.decode(src)
+            if (bytes == null) {
+                imageView.setImageDrawable(null)
+                currentRequest = null
+                WhiskerCustomEvent.dispatch(this, "error", mapOf("error" to "invalid data URL"))
+                return
+            }
+            currentRequest = imageView.load(bytes) {
+                listener(
+                    onSuccess = { _, result ->
+                        WhiskerCustomEvent.dispatch(
+                            this@WhiskerImageView,
+                            "load",
+                            mapOf(
+                                "width" to result.drawable.intrinsicWidth,
+                                "height" to result.drawable.intrinsicHeight,
+                            ),
+                        )
+                    },
+                    onError = { _, result ->
+                        WhiskerCustomEvent.dispatch(
+                            this@WhiskerImageView,
+                            "error",
+                            mapOf("error" to (result.throwable.message ?: "load failed")),
+                        )
+                    },
+                )
+                memoryCachePolicy(CachePolicy.DISABLED)
+                diskCachePolicy(CachePolicy.DISABLED)
+            }
+            return
+        }
+
         currentRequest = imageView.load(src) {
             crossfade(200)
             // Two requests that differ only by header are two different

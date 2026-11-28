@@ -335,6 +335,31 @@ public final class WhiskerImageView: WhiskerUI<WhiskerImageContentView> {
             }
         }
 
+        // `data:` bytes already live in the app; decoding them here keeps
+        // them out of Kingfisher's disk cache.
+        if WhiskerDataURL.isDataURL(value) {
+            imageView.kf.cancelDownloadTask()
+            guard let data = WhiskerDataURL.decode(value), let image = KFCrossPlatformImage(data: data) else {
+                imageView.image = nil
+                WhiskerCustomEvent.dispatch(
+                    from: self,
+                    name: "error",
+                    params: ["error": "The image data could not be decoded."]
+                )
+                return
+            }
+            imageView.image = image
+            WhiskerCustomEvent.dispatch(
+                from: self,
+                name: "load",
+                params: [
+                    "width": Self.pixelSize(of: image).width,
+                    "height": Self.pixelSize(of: image).height,
+                ]
+            )
+            return
+        }
+
         // `whisker-asset` resolves bundled assets to `file://` URLs.
         // Kingfisher's default `URL` source would load them through
         // `URLSession`, bypassing the local-file fast path.
