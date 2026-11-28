@@ -40,7 +40,10 @@
 //! ## Props
 //!
 //! - `src` — image URL (HTTPS recommended; `http://` works if the
-//!   host app's network security config allows cleartext).
+//!   host app's network security config allows cleartext). A base64
+//!   `data:image/...;base64,` URL is decoded in-process on Android, iOS,
+//!   and macOS and kept in memory only: it never reaches the disk cache,
+//!   so bytes the app may not persist stay off the device storage.
 //! - `mode` — content fit. Takes the typed [`ImageMode`] enum;
 //!   defaults to [`ImageMode::AspectFill`].
 //! - `headers` — extra request headers for remote sources, as a JSON
@@ -214,7 +217,8 @@ pub fn __whisker_element_module_definition() -> whisker::ElementModuleDefinition
 #[component]
 pub fn image(
     /// Image URL. `file://` loads from disk; `http(s)://` from the
-    /// network.
+    /// network; a base64 `data:` URL decodes in memory without touching
+    /// the disk cache.
     src: Signal<String>,
     /// Content fit. Defaults to [`ImageMode::AspectFill`].
     #[prop(default = ImageMode::default().into())]
