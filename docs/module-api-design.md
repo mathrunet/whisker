@@ -489,14 +489,6 @@ and prone to drift. Pick one.
 - Why `Owner` (Shape 3 mechanics) and what backs lifetime →
   [`reactivity-design.md`](./reactivity-design.md)
 
-## Desktop local-store location
-
-Local-store requires an absolute per-user data directory. If it cannot resolve
-one, operations fail instead of falling back to shared temporary storage. Unix
-application data directories and files use owner-only 0700 and 0600 permissions,
-respectively. Existing values are retained at their existing per-user location.
-Local-store is plaintext storage; use secure-store for secrets.
-
 ## WebView navigation origins
 
 Navigation patterns match parsed scheme, host and effective port, never URL
@@ -525,13 +517,6 @@ authenticity from URL matching: the authentication caller must validate a fresh
 state value and complete PKCE verification before accepting an authorization code.
 Custom schemes may be invoked by any app, even when correctly registered.
 
-## System-browser URL policy
-
-Web and desktop system-browser handoff and Android Custom Tabs accept only
-absolute HTTP(S) URLs. The Android ACTION_VIEW fallback applies the same policy.
-Authentication start URLs follow this policy; application callback schemes are
-validated separately and are not system-browser launch URLs.
-
 ## Secure-store key namespace
 
 Android reserves `__whisker_secure_keyset__` for its encrypted Tink keyset.
@@ -552,3 +537,14 @@ one, operations fail instead of falling back to shared temporary storage. Unix
 application data directories and files use owner-only 0700 and 0600 permissions,
 respectively. Existing values are retained at their existing per-user location.
 Local-store is plaintext storage; use secure-store for secrets.
+
+## System-browser URL policy
+
+`open_browser_async` and `open_auth_session_async` accept only absolute
+HTTP(S) URLs with a non-empty host. The check runs in the shared Rust API before
+the native module is invoked, so every platform applies the same policy and a
+refused URL resolves immediately with `BrowserResult::Error` /
+`AuthSessionResult::Error` instead of waiting for a completion event. Host name
+characters are not restricted, so internationalized and underscore host names
+are accepted. Application callback schemes are not system-browser launch URLs
+and are not subject to this policy.
