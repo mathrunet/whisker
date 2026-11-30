@@ -16,12 +16,14 @@ use crate::geo::LatLng;
 use crate::query::{Keep, MapFeature, MapTap, ScreenArea};
 use crate::render::{PlacedLabel, TileSet};
 use crate::sprite::SpriteStore;
-use crate::style::{GeoJsonOptions, Layer, Light, MapProjection, MapStyle, SourceKind, Style};
+use crate::style::{GeoJsonOptions, Layer, Light, MapProjection, MapStyle, Sky, SourceKind, Style};
+use crate::terrain::Relief;
 use crate::text::GlyphStore;
 use crate::tiles::pmtiles::Archive;
 use crate::tiles::{TileSource, log};
 
 /// A loaded style and the tile sources it reads.
+#[derive(Clone)]
 pub(crate) struct StyleState {
     pub sources: HashMap<String, Rc<TileSource>>,
     pub layers: Arc<Vec<Arc<Layer>>>,
@@ -30,6 +32,8 @@ pub(crate) struct StyleState {
     pub sprite: Vec<(String, String)>,
     pub sprites: Rc<SpriteStore>,
     pub projection: MapProjection,
+    pub relief: Option<Rc<Relief>>,
+    pub sky: Option<Sky>,
     /// Asks the map for another frame once something it waits on has arrived.
     pub on_change: Rc<dyn Fn()>,
 }
@@ -38,6 +42,7 @@ pub(crate) struct StyleState {
 pub(crate) struct LayerSlot {
     pub layer: LayerHandle,
     pub anchor: Cell<LatLng>,
+    pub altitude: Cell<f64>,
     pub before: RefCell<Option<String>>,
     pub target: Cell<Option<LayerTarget>>,
 }
@@ -79,6 +84,9 @@ pub(crate) struct MapInner {
     touching: Cell<bool>,
     /// Each source's `data_version` as of the last frame.
     seen_data: RefCell<HashMap<String, u64>>,
+    terrain_revision: Cell<Option<RwSignal<u64>>>,
+    /// The terrain and its source's `data_version` as of the last frame.
+    seen_terrain: Cell<(usize, u64)>,
 }
 
 impl MapInner {
@@ -111,6 +119,8 @@ impl MapInner {
             idle: Cell::new(false),
             touching: Cell::new(false),
             seen_data: RefCell::new(HashMap::new()),
+            terrain_revision: Cell::new(None),
+            seen_terrain: Cell::new((0, 0)),
         })
     }
 
@@ -132,11 +142,56 @@ impl MapInner {
             self.pending_edits.borrow_mut().push(edit);
             return;
         };
+        let painted = match &edit {
+            StyleEdit::SetPaint(layer, ..) => Some(layer.clone()),
+            _ => None,
+        };
         edit.apply(json);
+        if let Some(layer) = painted
+            && self.replace_layer(json, &layer)
+        {
+            return;
+        }
         let style = Style::from_json(json);
         let base = base.clone();
         drop(document);
         self.install_style(style, base.as_deref());
+    }
+
+    /// Swaps in the layer `id` as `document` now defines it, without reloading the rest of the
+    /// style; false when it cannot.
+    fn replace_layer(&self, document: &serde_json::Value, id: &str) -> bool {
+        let Some(state) = self.style() else {
+            return false;
+        };
+        let layers_json = document.get("layers").cloned().unwrap_or_default();
+        let Some(layer) = layers_json
+            .as_array()
+            .and_then(|layers| {
+                layers
+                    .iter()
+                    .find(|l| l.get("id").and_then(serde_json::Value::as_str) == Some(id))
+            })
+            .and_then(crate::style::parse_layer)
+        else {
+            return false;
+        };
+        let mut layers = (*state.layers).clone();
+        let Some(slot) = layers.iter_mut().find(|l| l.id == id) else {
+            return false;
+        };
+        *slot = Arc::new(layer);
+        let layers = Arc::new(layers);
+        crate::work::register_layers(&layers, &layers_json);
+        for source in state.sources.values() {
+            source.restyle(layers.clone());
+        }
+        *self.style.borrow_mut() = Some(Rc::new(StyleState {
+            layers,
+            ..(*state).clone()
+        }));
+        self.request_frame();
+        true
     }
 
     /// Replaces a GeoJSON source's data; other sources are left alone.
@@ -257,7 +312,33 @@ impl MapInner {
 
     pub fn view(&self) -> View {
         let (width, height) = self.logical_size();
-        View::projected(self.camera.get(), width, height, self.projection())
+        View::projected(self.camera.get(), width, height, self.projection()).grounded(self.relief())
+    }
+
+    pub fn relief(&self) -> Option<Rc<Relief>> {
+        self.style()?.relief.clone()
+    }
+
+    pub fn bind_terrain_revision(&self, signal: RwSignal<u64>) {
+        self.terrain_revision.set(Some(signal));
+    }
+
+    /// Bumps the terrain revision when the terrain or its loaded heights changed.
+    fn report_terrain(&self) {
+        let relief = self.relief();
+        let seen = relief.as_ref().map_or((0, 0), |relief| {
+            (
+                Rc::as_ptr(relief) as usize,
+                relief.source.data_version.get(),
+            )
+        });
+        if self.seen_terrain.replace(seen) != seen
+            && let Some(signal) = self.terrain_revision.get()
+        {
+            whisker::spawn_local(async move {
+                signal.set(signal.get_untracked().wrapping_add(1));
+            });
+        }
     }
 
     pub fn projection(&self) -> MapProjection {
@@ -358,8 +439,12 @@ impl MapInner {
 
     /// Offers a tap to the layers from the top down; returns whether one took it.
     pub fn tap_layers(&self, point: DVec2) -> bool {
+        let to_ground = self.view().perspective_to_ground(point);
         self.layers().iter().rev().any(|slot| {
-            slot.target.get().is_some_and(|target| {
+            slot.target.get().is_some_and(|mut target| {
+                if let Some(perspective) = to_ground {
+                    target.projection = crate::render::mat(perspective);
+                }
                 slot.layer
                     .borrow_mut()
                     .tap([point.x as f32, point.y as f32], &target)
@@ -370,6 +455,9 @@ impl MapInner {
     /// Advances any motion and resolves the camera for the frame about to draw.
     pub fn begin_frame(&self, frame: &FrameInfo, size: SurfaceSize) -> View {
         self.size.set(size);
+        if let Some(relief) = self.relief() {
+            relief.begin_frame();
+        }
         let sampled = {
             let view = self.view();
             self.animation
@@ -416,6 +504,7 @@ impl MapInner {
         let animating = self.animation.borrow().is_some();
         let moved = self.drawn_camera.replace(self.camera.get()) != self.camera.get();
         self.report(moved, animating);
+        self.report_terrain();
         if animating || moved || self.busy.get() {
             self.request_frame();
         }
@@ -550,7 +639,7 @@ impl MapInner {
                 .and_then(|p| p.sources.get(&id))
                 .filter(|kept| kept.definition == source)
             {
-                kept.reset(layers.clone());
+                kept.restyle(layers.clone());
                 sources.insert(id, kept.clone());
                 continue;
             }
@@ -592,7 +681,22 @@ impl MapInner {
             .into_iter()
             .map(|(id, url)| (id, resolve_url(base, &url)))
             .collect();
+        let relief = style.terrain.as_ref().and_then(|terrain| {
+            let source = sources.get(&terrain.source)?;
+            if !matches!(source.source.borrow().kind, SourceKind::RasterDem { .. }) {
+                return None;
+            }
+            previous
+                .as_ref()
+                .and_then(|p| p.relief.clone())
+                .filter(|kept| {
+                    Rc::ptr_eq(&kept.source, source) && kept.exaggeration == terrain.exaggeration
+                })
+                .or_else(|| Some(Relief::new(source.clone(), terrain.exaggeration)))
+        });
         let state = StyleState {
+            relief,
+            sky: style.sky,
             sources,
             layers,
             light: style.light,
@@ -621,6 +725,9 @@ impl MapInner {
 pub(crate) enum StyleEdit {
     AddSource(String, serde_json::Value),
     AddLayer(serde_json::Value, Option<String>),
+    SetTerrain(Option<serde_json::Value>),
+    /// Sets one paint property of a layer, or removes it for `null`.
+    SetPaint(String, String, serde_json::Value),
 }
 
 impl StyleEdit {
@@ -653,6 +760,39 @@ impl StyleEdit {
                     })
                     .unwrap_or(layers.len());
                 layers.insert(index, layer);
+            }
+            StyleEdit::SetPaint(id, name, value) => {
+                let Some(layer) = document
+                    .get_mut("layers")
+                    .and_then(serde_json::Value::as_array_mut)
+                    .and_then(|layers| {
+                        layers.iter_mut().find(|l| {
+                            l.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
+                        })
+                    })
+                    .and_then(serde_json::Value::as_object_mut)
+                else {
+                    return;
+                };
+                let paint = layer
+                    .entry("paint")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(paint) = paint.as_object_mut() {
+                    if value.is_null() {
+                        paint.remove(&name);
+                    } else {
+                        paint.insert(name, value);
+                    }
+                }
+            }
+            StyleEdit::SetTerrain(terrain) => {
+                let Some(document) = document.as_object_mut() else {
+                    return;
+                };
+                match terrain {
+                    Some(terrain) => document.insert("terrain".to_string(), terrain),
+                    None => document.remove("terrain"),
+                };
             }
         }
     }
@@ -818,6 +958,40 @@ mod tests {
         );
         assert_eq!(resolve_url(base, "https://other/x"), "https://other/x");
         assert_eq!(resolve_url(None, "x"), "x");
+    }
+
+    #[test]
+    fn a_paint_change_swaps_only_the_layer() {
+        let document = serde_json::json!({
+            "sources": {"v": {"type": "vector", "tiles": ["https://example.com/{z}/{x}/{y}.pbf"]}},
+            "layers": [
+                {"id": "fill", "type": "fill", "source": "v", "source-layer": "b",
+                    "paint": {"fill-color": "red", "fill-opacity": 0.5}},
+                {"id": "line", "type": "line", "source": "v", "source-layer": "b"},
+            ],
+        });
+        let map = MapInner::new(MapCamera::default());
+        *map.document.borrow_mut() = Some((document.clone(), None));
+        map.install_style(Style::from_json(&document), None);
+        let before = map.style().unwrap();
+
+        map.edit_style(StyleEdit::SetPaint(
+            "fill".into(),
+            "fill-color".into(),
+            serde_json::json!("blue"),
+        ));
+        map.edit_style(StyleEdit::SetPaint(
+            "fill".into(),
+            "fill-opacity".into(),
+            serde_json::Value::Null,
+        ));
+
+        let after = map.style().unwrap();
+        assert!(Rc::ptr_eq(&before.sources["v"], &after.sources["v"]));
+        assert!(Arc::ptr_eq(&before.layers[1], &after.layers[1]));
+        let paint = map.document.borrow().as_ref().unwrap().0["layers"][0]["paint"].clone();
+        assert_eq!(paint, serde_json::json!({"fill-color": "blue"}));
+        assert!(after.layers[0].has("fill-color") && !after.layers[0].has("fill-opacity"));
     }
 
     #[test]

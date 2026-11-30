@@ -3,7 +3,6 @@ package rs.whisker.runtime
 import android.app.Activity
 import android.content.Context
 import android.content.MutableContextWrapper
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -58,6 +57,7 @@ private class ScrollOffsetBatch(val nodes: LongArray, val offsets: FloatArray)
 class WhiskerView(context: Context) :
     WhiskerContainerView(context),
     Choreographer.FrameCallback,
+    WhiskerFrameHost,
     WhiskerRuntimeOwner {
     override val runtimeContext: Context
         get() = context
@@ -77,14 +77,9 @@ class WhiskerView(context: Context) :
     }
     private var frameScheduled = false
     private var windowVisible = true
+    private var viewFrames = LinkedHashSet<WhiskerUI<*>>()
+    private var runningViewFrames = false
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val runsInBackground by lazy {
-        val application = context.packageManager.getApplicationInfo(
-            context.packageName,
-            PackageManager.GET_META_DATA,
-        )
-        application.metaData?.getBoolean("rs.whisker.runsInBackground") == true
-    }
     private var backgroundDriveScheduled = false
     private val backgroundDrive = Runnable {
         backgroundDriveScheduled = false
@@ -415,11 +410,11 @@ class WhiskerView(context: Context) :
     /**
      * Whether the Activity being destroyed may leave this runtime running without a window.
      *
-     * Requires the `rs.whisker.runsInBackground` opt-in, a held [WhiskerRuntimeRetention] lease
-     * and a view created by [obtain], whose context can be moved off the destroyed Activity.
+     * Requires a held [WhiskerRuntimeRetention] lease and a view created by [obtain], whose
+     * context can be moved off the destroyed Activity.
      */
     private fun canRetainHeadless(): Boolean =
-        nativeHandle != 0L && !permanentlyDestroyed && runsInBackground &&
+        nativeHandle != 0L && !permanentlyDestroyed &&
             context is MutableContextWrapper && WhiskerRuntimeRetention.isRequested
 
     /** Detaches from the destroyed Activity and keeps the runtime for the next [obtain]. */
@@ -441,7 +436,7 @@ class WhiskerView(context: Context) :
 
     /** True while a hidden or windowless runtime should process background work. */
     private fun drivesInBackground(): Boolean =
-        if (isAttachedToWindow) !windowVisible && runsInBackground else retainedHeadless
+        if (isAttachedToWindow) !windowVisible else retainedHeadless
 
     private fun destroyRuntime(permanent: Boolean = false) {
         if (retainedHeadless) {
@@ -464,6 +459,7 @@ class WhiskerView(context: Context) :
         mainHandler.removeCallbacks(continuousEventFlush)
         mainHandler.removeCallbacks(moduleEventFlush)
         scene.clear()
+        viewFrames.clear()
         pendingContinuousEvents.clear()
         pendingModuleEvents.clear()
         WhiskerAppContext.popRuntimeOwner(this)
@@ -598,6 +594,8 @@ class WhiskerView(context: Context) :
             post { requestFrameFromNative() }
             return
         }
+        // The tick that follows the View frames picks up anything they wake.
+        if (runningViewFrames) return
         if (!frameScheduled) {
             frameScheduled = true
             choreographer.postFrameCallback(this)
@@ -611,6 +609,7 @@ class WhiskerView(context: Context) :
             mountWhenSized()
             return
         }
+        runViewFrames(frameTimeNanos)
         // Queued module events (such as the first safe-area insets) must land before this frame lays out.
         moduleEventFlush.run()
         val density = resources.displayMetrics.density
@@ -622,7 +621,24 @@ class WhiskerView(context: Context) :
             density,
         )
         measurements.endFrame()
-        if (!idle) requestFrameFromNative()
+        if (!idle || viewFrames.isNotEmpty()) requestFrameFromNative()
+    }
+
+    override fun requestViewFrame(view: WhiskerUI<*>) {
+        viewFrames.add(view)
+        requestFrameFromNative()
+    }
+
+    private fun runViewFrames(frameTimeNanos: Long) {
+        if (viewFrames.isEmpty()) return
+        val due = viewFrames
+        viewFrames = LinkedHashSet()
+        runningViewFrames = true
+        try {
+            due.forEach { it.runWhiskerFrame(frameTimeNanos) }
+        } finally {
+            runningViewFrames = false
+        }
     }
 
     fun beginBootstrapFromNative() = bootstrap.begin()
@@ -1013,8 +1029,8 @@ class WhiskerView(context: Context) :
          * [activity].
          *
          * Views created here can outlive their Activity while a [WhiskerRuntimeRetention] lease
-         * is held and the app opts into `rs.whisker.runsInBackground`; the next call adopts the
-         * same runtime, so playback and other background state continue without a restart.
+         * is held; the next call adopts the same runtime, so playback and other background
+         * state continue without a restart.
          */
         @JvmStatic
         public fun obtain(activity: Activity): WhiskerView {

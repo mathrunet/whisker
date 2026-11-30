@@ -12,8 +12,7 @@
 //       override fun onDestroy() { lease?.release(); lease = null }
 //   }
 //
-// Retention only applies to apps that opt into `rs.whisker.runsInBackground` and to views created
-// through `WhiskerView.obtain`. While retained, the view is detached from any window and keeps
+// Retention only applies to views created through `WhiskerView.obtain`. While retained, the view is detached from any window and keeps
 // driving module events, tasks and reactive work without layout or presentation. The next Activity
 // that calls `WhiskerView.obtain` adopts the same view and runtime. When the last lease is released,
 // a runtime retained without a window is destroyed.

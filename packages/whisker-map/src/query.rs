@@ -130,7 +130,8 @@ fn label_feature(
     };
     let layers = features.layers();
     let symbol = symbols.get(label.symbol)?;
-    let layer = style.layers.get(symbol.layer)?;
+    let built = label.tile.built_layer(symbol.layer)?;
+    let layer = style.layers.iter().find(|layer| layer.id == built.id)?;
     let source_layer = layers.get(symbol.source_layer)?;
     let feature = source_layer.features.get(symbol.feature)?;
     (keep.layer(layer) && keep.feature(feature, zoom)).then(|| {
@@ -333,7 +334,8 @@ pub(crate) fn features_in(
                         ring.iter()
                             .filter_map(|q| {
                                 let local = DVec2::new(f64::from(q[0]), f64::from(q[1])) / extent;
-                                view.world_to_screen(((origin + local) * scale).extend(0.0))
+                                let world = (origin + local) * scale;
+                                view.world_to_screen(world.extend(view.ground_z(world)))
                             })
                             .collect()
                     })
@@ -534,7 +536,7 @@ fn extrusion_hits(
     let meters = view.pixels_per_meter();
     let project = |q: [i32; 2], height: f64| {
         let world = (origin + DVec2::new(f64::from(q[0]), f64::from(q[1])) / extent) * scale;
-        view.world_to_screen(world.extend(height * meters))
+        view.world_to_screen(world.extend(height * meters + view.ground_z(world)))
     };
     let mut floors = [Vec::new(), Vec::new()];
     for ring in &feature.geometry {

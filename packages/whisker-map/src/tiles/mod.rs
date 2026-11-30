@@ -14,6 +14,10 @@ use crate::geo::{PlacedTile, TileId};
 use crate::style::{Layer, LayerKind, Source, SourceKind};
 use bucket::Bucket;
 
+type StyleLayers = Arc<Vec<Arc<Layer>>>;
+/// A style's layers and, for each, the index the tile built it at.
+type Remap = (StyleLayers, Rc<[Option<usize>]>);
+
 /// What a loaded tile holds.
 pub(crate) enum TileContent {
     Vector {
@@ -87,11 +91,67 @@ pub(crate) struct LoadedTile {
     pub content: TileContent,
     /// GPU objects, made by the renderer on first draw.
     pub gpu: RefCell<Option<Box<dyn std::any::Any>>>,
+    /// The style layers the buckets' and symbols' layer indices point into.
+    layers: Arc<Vec<Arc<Layer>>>,
+    remap: RefCell<Option<Remap>>,
+}
+
+impl LoadedTile {
+    pub fn new(id: TileId, content: TileContent, layers: Arc<Vec<Arc<Layer>>>) -> LoadedTile {
+        LoadedTile {
+            id,
+            content,
+            gpu: RefCell::new(None),
+            layers,
+            remap: RefCell::new(None),
+        }
+    }
+
+    /// The index the tile's buckets and symbols use for layer `index` of `layers`, or `None` when
+    /// the tile was built without that layer.
+    pub fn built_index(&self, layers: &Arc<Vec<Arc<Layer>>>, index: usize) -> Option<usize> {
+        if Arc::ptr_eq(&self.layers, layers) {
+            return Some(index);
+        }
+        let mut remap = self.remap.borrow_mut();
+        if !remap
+            .as_ref()
+            .is_some_and(|(to, _)| Arc::ptr_eq(to, layers))
+        {
+            let built: HashMap<&str, usize> = self
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(i, layer)| (layer.id.as_str(), i))
+                .collect();
+            let table = layers
+                .iter()
+                .map(|layer| {
+                    built
+                        .get(layer.id.as_str())
+                        .copied()
+                        .filter(|&i| self.layers[i].kind == layer.kind)
+                })
+                .collect();
+            *remap = Some((layers.clone(), table));
+        }
+        remap.as_ref()?.1.get(index).copied().flatten()
+    }
+
+    /// The layer the tile's buckets and symbols call `index`.
+    pub fn built_layer(&self, index: usize) -> Option<&Arc<Layer>> {
+        self.layers.get(index)
+    }
 }
 
 struct Entry {
     state: TileState,
     used: u64,
+    /// The data set the content was made from; an older one is drawn until its remake loads.
+    generation: u64,
+    reloading: bool,
+    /// The content this entry held before its remake, until the remake is on the GPU.
+    previous: Option<Rc<LoadedTile>>,
 }
 
 type TileFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Option<TileContent>>>>;
@@ -115,6 +175,7 @@ pub(crate) struct TileSource {
     failed: Cell<bool>,
     /// Counts each tile that finishes loading and each new data set.
     pub data_version: Cell<u64>,
+    generation: Cell<u64>,
     geojson: RefCell<Option<crate::work::GeoJson>>,
     on_change: Rc<dyn Fn()>,
     loader: RefCell<Option<Loader>>,
@@ -151,6 +212,7 @@ impl TileSource {
             ready: Cell::new(ready),
             failed: Cell::new(failed),
             data_version: Cell::new(0),
+            generation: Cell::new(0),
             geojson: RefCell::new(None),
             on_change,
             loader: RefCell::new(None),
@@ -199,7 +261,7 @@ impl TileSource {
     /// Cuts this source's tiles from `index`, replacing any tiles made from earlier data.
     pub fn set_geojson(self: &Rc<Self>, index: crate::work::GeoJson) {
         let weak = Rc::downgrade(self);
-        self.tiles.borrow_mut().clear();
+        self.generation.set(self.generation.get() + 1);
         *self.geojson.borrow_mut() = Some(index.clone());
         self.data_version.set(self.data_version.get() + 1);
         self.set_loader(Rc::new(move |id| {
@@ -230,17 +292,35 @@ impl TileSource {
         (self.on_change)();
     }
 
-    /// Throws away every tile, for a style change that alters their geometry.
-    pub fn reset(&self, layers: Arc<Vec<Arc<Layer>>>) {
-        let indices = layers
+    /// Takes the style's new layers, remaking tiles only when a layer reading this source changed
+    /// what they are built from; the old tiles are drawn until their remakes load.
+    pub fn restyle(&self, layers: Arc<Vec<Arc<Layer>>>) {
+        let indices: Vec<usize> = layers
             .iter()
             .enumerate()
             .filter(|(_, layer)| layer.source.as_deref() == Some(self.id.as_str()))
             .map(|(i, _)| i)
             .collect();
+        // Raster tiles do not depend on the style's layers.
+        let raster = matches!(
+            self.source.borrow().kind,
+            SourceKind::Raster { .. } | SourceKind::RasterDem { .. }
+        );
+        let remake = !raster && {
+            let old = self.layers.borrow();
+            indices.iter().any(|&i| {
+                let layer = &layers[i];
+                !old.iter()
+                    .any(|built| built.id == layer.id && built.tile_inputs == layer.tile_inputs)
+            })
+        };
         *self.layer_indices.borrow_mut() = indices;
         *self.layers.borrow_mut() = layers;
-        self.tiles.borrow_mut().clear();
+        if remake {
+            self.generation.set(self.generation.get() + 1);
+            self.data_version.set(self.data_version.get() + 1);
+            (self.on_change)();
+        }
     }
 
     /// The zoom of the tiles that best fit a camera zoom.
@@ -348,21 +428,60 @@ impl TileSource {
         chosen
     }
 
+    /// Asks for `id` and keeps it from eviction this frame.
+    pub fn want(self: &Rc<Self>, id: TileId) {
+        if self.ready.get() && self.in_bounds(id) {
+            self.request(id);
+        }
+    }
+
+    /// The tile `id` once it has loaded, without asking for it.
+    pub fn loaded_tile(&self, id: TileId) -> Option<Rc<LoadedTile>> {
+        let mut tiles = self.tiles.borrow_mut();
+        let entry = tiles.get_mut(&id)?;
+        entry.used = entry.used.max(self.frame.get());
+        match &entry.state {
+            TileState::Loaded(tile) => Some(tile.clone()),
+            _ => entry.previous.clone(),
+        }
+    }
+
+    /// Every tile that has loaded.
+    pub fn loaded_tiles(&self) -> Vec<Rc<LoadedTile>> {
+        self.tiles
+            .borrow()
+            .values()
+            .filter_map(|entry| match &entry.state {
+                TileState::Loaded(tile) => Some(tile.clone()),
+                _ => entry.previous.clone(),
+            })
+            .collect()
+    }
+
     fn loaded(
         &self,
         id: TileId,
         ready: &mut dyn FnMut(&LoadedTile) -> bool,
     ) -> Option<Rc<LoadedTile>> {
-        let tile = {
+        let (tile, previous) = {
             let mut tiles = self.tiles.borrow_mut();
             let entry = tiles.get_mut(&id)?;
             entry.used = self.frame.get();
-            match &entry.state {
-                TileState::Loaded(tile) => tile.clone(),
-                _ => return None,
-            }
+            let tile = match &entry.state {
+                TileState::Loaded(tile) => Some(tile.clone()),
+                _ => None,
+            };
+            (tile, entry.previous.clone())
         };
-        ready(&tile).then_some(tile)
+        if let Some(tile) = tile.filter(|tile| ready(tile)) {
+            if previous.is_some()
+                && let Some(entry) = self.tiles.borrow_mut().get_mut(&id)
+            {
+                entry.previous = None;
+            }
+            return Some(tile);
+        }
+        previous.filter(|tile| ready(tile))
     }
 
     fn request(self: &Rc<Self>, id: TileId) {
@@ -370,25 +489,38 @@ impl TileSource {
             let mut tiles = self.tiles.borrow_mut();
             if let Some(entry) = tiles.get_mut(&id) {
                 entry.used = self.frame.get();
-                return;
+                if entry.generation == self.generation.get()
+                    || entry.reloading
+                    || matches!(entry.state, TileState::Loading)
+                    || self.in_flight.get() >= MAX_IN_FLIGHT
+                {
+                    return;
+                }
+                entry.reloading = true;
+            } else {
+                if self.in_flight.get() >= MAX_IN_FLIGHT {
+                    return;
+                }
+                tiles.insert(
+                    id,
+                    Entry {
+                        state: TileState::Loading,
+                        used: self.frame.get(),
+                        generation: self.generation.get(),
+                        reloading: false,
+                        previous: None,
+                    },
+                );
             }
-            if self.in_flight.get() >= MAX_IN_FLIGHT {
-                return;
-            }
-            tiles.insert(
-                id,
-                Entry {
-                    state: TileState::Loading,
-                    used: self.frame.get(),
-                },
-            );
         }
+        let generation = self.generation.get();
         self.in_flight.set(self.in_flight.get() + 1);
         let weak = Rc::downgrade(self);
+        let layers = self.layers.borrow().clone();
         let future = self.load(id);
         whisker::spawn_local(async move {
             let content = future.await;
-            finish(&weak, id, content);
+            finish(&weak, id, generation, layers, content);
         });
     }
 
@@ -438,21 +570,30 @@ impl TileSource {
     }
 }
 
-fn finish(weak: &Weak<TileSource>, id: TileId, content: Option<TileContent>) {
+fn finish(
+    weak: &Weak<TileSource>,
+    id: TileId,
+    generation: u64,
+    layers: Arc<Vec<Arc<Layer>>>,
+    content: Option<TileContent>,
+) {
     let Some(source) = weak.upgrade() else { return };
     source
         .in_flight
         .set(source.in_flight.get().saturating_sub(1));
     let state = match content {
-        Some(content) => TileState::Loaded(Rc::new(LoadedTile {
-            id,
-            content,
-            gpu: RefCell::new(None),
-        })),
+        Some(content) => TileState::Loaded(Rc::new(LoadedTile::new(id, content, layers))),
         None => TileState::Empty,
     };
     if let Some(entry) = source.tiles.borrow_mut().get_mut(&id) {
-        entry.state = state;
+        let fresh = matches!(state, TileState::Loaded(_));
+        let old = std::mem::replace(&mut entry.state, state);
+        entry.previous = match old {
+            TileState::Loaded(old) if fresh => Some(old),
+            _ => None,
+        };
+        entry.generation = generation;
+        entry.reloading = false;
     }
     source.data_version.set(source.data_version.get() + 1);
     (source.on_change)();
@@ -597,6 +738,7 @@ fn decode_dem(image: &image::RgbaImage, terrarium: bool) -> Dem {
     let stride = size as usize + 2;
     let mut heights = vec![0.0f32; stride * stride];
     for y in 0..size {
+        let mut last = 0.0;
         for x in 0..size {
             let [r, g, b, _] = image.get_pixel(x, y).0;
             let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
@@ -605,7 +747,11 @@ fn decode_dem(image: &image::RgbaImage, terrarium: bool) -> Dem {
             } else {
                 -10000.0 + (r * 256.0 * 256.0 + g * 256.0 + b) * 0.1
             };
-            heights[(y as usize + 1) * stride + x as usize + 1] = height;
+            // Some published tiles hold no-data spikes such as 32767 m, which take their neighbor's height.
+            if (-11_000.0..=9_000.0).contains(&height) {
+                last = height;
+            }
+            heights[(y as usize + 1) * stride + x as usize + 1] = last;
         }
     }
     // Borders repeat the edge so slopes at the tile's edge stay flat.

@@ -94,6 +94,13 @@ Android, iOS, and macOS carry these interactions through the mobile FFI Driver.
 Web and Linux use Rust calls directly. The Driver adapts the boundary; it
 does not take over layout, scheduling policy, or platform drawing.
 
+While its view is hidden or the app is inactive, the Android and iOS Host
+keeps processing native events and task wakes without measuring or presenting
+the scene. Keeping the process alive in the background still needs the
+platform's own mechanism, such as an iOS background mode or an Android
+foreground service. Detaching the view pauses its runtime, except for the
+Android runtime retention described next.
+
 On Android, a foreground service can outlive the Activity, for example when the
 user removes the task from Recents during playback. A native module that keeps
 such work running holds a `WhiskerRuntimeRetention` lease. When the host
@@ -398,3 +405,14 @@ issues, PRs, and Git history preserve the discussions behind it.
 The generated wrapper pins `distributionSha256Sum` to Gradle's official checksum
 for the selected binary ZIP. Update the URL and checksum together when deliberately
 changing Gradle versions. The wrapper verifies downloaded distributions before use.
+
+## Android cleartext policy
+
+The generated main manifest denies cleartext traffic by default. A debug-only
+manifest overlay enables development connections; release variants do not include
+that overlay. Applications that require production HTTP must set
+`android:usesCleartextTraffic` or `android:networkSecurityConfig` on the main
+manifest's `application` element themselves, for example from a project plugin;
+`whisker.rs` has no setting for it. Verify the final merged manifest when using
+plugins that supply network security configuration or application-attribute
+overrides.

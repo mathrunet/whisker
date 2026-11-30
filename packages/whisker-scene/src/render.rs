@@ -15,7 +15,7 @@ use whisker::css::Color;
 use whisker_surface::{FrameInfo, SurfaceSize};
 use whisker_wgpu::{Gpu, Layer, LayerHost, LayerTarget, Renderer, wgpu};
 
-use crate::raycast::{dispatch_tap, ray_through};
+use crate::raycast::{dispatch_tap, ray_through, reach_through};
 
 pub(crate) use collect::{Collected, Draw, camera_for, collect, within_distance};
 pub(crate) use pipeline::{material_source, translucent};
@@ -94,7 +94,10 @@ impl SceneRenderer {
                 .flags
                 .sample_count_supported(MSAA_SAMPLES)
         };
-        let samples = if multisample(format) && multisample(DEPTH_FORMAT) {
+        // Native GLES drivers such as the Android emulator's report 4x support but leave the multisampled framebuffer incomplete, dropping every draw.
+        let native_gl =
+            !cfg!(target_arch = "wasm32") && gpu.adapter.get_info().backend == wgpu::Backend::Gl;
+        let samples = if !native_gl && multisample(format) && multisample(DEPTH_FORMAT) {
             MSAA_SAMPLES
         } else {
             1
@@ -1046,9 +1049,11 @@ impl Layer for SceneLayer {
             return false;
         };
         let eye = view.inverse().transform_point3(Vec3::ZERO);
+        // Past the far plane nothing is drawn, so nothing there takes the tap.
+        let reach = reach_through(view_proj, Vec2::from(point), size);
         self.scene
             .raycast_from(ray, eye)
             .first()
-            .is_some_and(dispatch_tap)
+            .is_some_and(|hit| hit.distance <= reach && dispatch_tap(hit))
     }
 }

@@ -1,6 +1,7 @@
 //! Symbol layers: text and icons placed in screen space each frame.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use super::{
     DrawUniform, FrameRecorder, GpuMesh, MeshRef, Program, Shared, Step, TextureRef, TileSet,
 };
 use crate::camera::View;
-use crate::geo::PlacedTile;
+use crate::geo::{PlacedTile, TileId};
 use crate::map::{MapInner, StyleState};
 use crate::sprite::SpriteImage;
 use crate::style::color::Rgba;
@@ -255,6 +256,7 @@ struct LayerProps {
     icon_anchor: crate::text::Anchor,
     icon_offset: [f32; 2],
     icon_rotate: f64,
+    layer_key: u64,
 }
 
 impl LayerProps {
@@ -263,6 +265,11 @@ impl LayerProps {
         let follows_line =
             |name: &str| !matches!(layer.get(name).string(ctx).as_deref(), Some("viewport"));
         LayerProps {
+            layer_key: {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                layer.id.hash(&mut hasher);
+                hasher.finish()
+            },
             text_size: layer.get("text-size").number(ctx, 16.0) as f32,
             icon_size: layer.get("icon-size").number(ctx, 1.0) as f32,
             text_color: layer.get("text-color").color(ctx, Rgba::BLACK),
@@ -313,6 +320,8 @@ pub(crate) struct PlacedLabel {
 struct Fade {
     opacity: f32,
     seen: u64,
+    /// Where the label stands, in world units of 0 to 1 per wrap.
+    at: DVec2,
 }
 
 pub(crate) struct LabelRenderer {
@@ -322,7 +331,8 @@ pub(crate) struct LabelRenderer {
     textures: Vec<wgpu::BindGroup>,
     /// Per style layer: the mesh, texture, and texture size of each draw, icons first.
     draws: HashMap<usize, Vec<(usize, usize, [f32; 2])>>,
-    fades: HashMap<u64, Fade>,
+    /// Per label identity, so a label keeps its fade when another zoom's tile replaces its own.
+    fades: HashMap<u64, Vec<Fade>>,
     frame: u64,
     last: Option<Instant>,
     pub placed: Vec<PlacedLabel>,
@@ -403,6 +413,8 @@ impl LabelRenderer {
             atlas: self.atlas.as_mut().expect("atlas"),
             grid: &mut grid,
             fades: &mut self.fades,
+            claimed: HashSet::new(),
+            claimed_zooms: Vec::new(),
             frame: self.frame,
             dt,
             animating: &mut animating,
@@ -421,12 +433,24 @@ impl LabelRenderer {
             };
             let props = LayerProps::new(layer, &ctx);
             let mut batches: HashMap<usize, Batch> = HashMap::new();
-            for (tile_placed, tile) in source_tiles.iter().filter(|(p, _)| p.id.z == *ideal) {
+            // Tiles standing in for ones still loading carry their labels, nearest zoom first, each
+            // leaving out what a tile placed before it already covers.
+            let mut ordered: Vec<&(PlacedTile, Rc<LoadedTile>)> = source_tiles.iter().collect();
+            ordered.sort_by_key(|(p, _)| {
+                let z = i32::from(p.id.z) - i32::from(*ideal);
+                (z < 0, z.abs())
+            });
+            placer.claimed.clear();
+            placer.claimed_zooms.clear();
+            for (tile_placed, tile) in ordered {
                 let TileContent::Vector { symbols, .. } = &tile.content else {
                     continue;
                 };
+                let Some(built) = tile.built_index(&style.layers, index) else {
+                    continue;
+                };
                 for (symbol_index, symbol) in symbols.iter().enumerate() {
-                    if symbol.layer != index {
+                    if symbol.layer != built {
                         continue;
                     }
                     for bounds in placer.place(&props, *tile_placed, symbol, &mut batches) {
@@ -438,6 +462,10 @@ impl LabelRenderer {
                         });
                     }
                 }
+                placer.claimed.insert(*tile_placed);
+                if !placer.claimed_zooms.contains(&tile_placed.id.z) {
+                    placer.claimed_zooms.push(tile_placed.id.z);
+                }
             }
             let mut batches: Vec<(usize, Batch)> = batches
                 .into_iter()
@@ -448,7 +476,10 @@ impl LabelRenderer {
             layer_batches.push((index, batches));
         }
         let frame = self.frame;
-        self.fades.retain(|_, fade| fade.seen == frame);
+        self.fades.retain(|_, fades| {
+            fades.retain(|fade| fade.seen == frame);
+            !fades.is_empty()
+        });
         for (index, batches) in layer_batches {
             let mut draws = Vec::new();
             for (texture, batch) in batches {
@@ -484,6 +515,7 @@ impl LabelRenderer {
                 stencil: 0,
                 mesh: MeshRef::Labels(mesh),
                 texture: Some(TextureRef::Labels(texture)),
+                heights: None,
             });
         }
     }
@@ -505,7 +537,10 @@ struct Placer<'a> {
     style: &'a StyleState,
     atlas: &'a mut GlyphAtlas,
     grid: &'a mut CollisionGrid,
-    fades: &'a mut HashMap<u64, Fade>,
+    fades: &'a mut HashMap<u64, Vec<Fade>>,
+    /// The tiles whose labels this layer has placed so far.
+    claimed: HashSet<PlacedTile>,
+    claimed_zooms: Vec<u8>,
     frame: u64,
     dt: f32,
     animating: &'a mut bool,
@@ -534,6 +569,40 @@ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 impl Placer<'_> {
+    fn claimed_by_another_zoom(&self, z: u8, at: DVec2) -> bool {
+        self.claimed_zooms
+            .iter()
+            .filter(|&&c| c != z)
+            .any(|&c| self.claimed.contains(&tile_at(c, at)))
+    }
+
+    /// Steps the fade of the label `key` at `at`, matched within a quarter tile of the current
+    /// zoom, and returns its opacity.
+    fn fade_in(&mut self, key: u64, at: DVec2) -> f32 {
+        let reach = 0.25 / 2f64.powf(self.view.zoom().floor());
+        let frame = self.frame;
+        let fades = self.fades.entry(key).or_default();
+        let index = fades
+            .iter()
+            .position(|f| f.seen != frame && f.at.distance(at) < reach)
+            .unwrap_or_else(|| {
+                fades.push(Fade {
+                    opacity: 0.0,
+                    seen: 0,
+                    at,
+                });
+                fades.len() - 1
+            });
+        let fade = &mut fades[index];
+        fade.at = at;
+        fade.opacity = (fade.opacity + self.dt / FADE_SECONDS).min(1.0);
+        fade.seen = frame;
+        if fade.opacity < 1.0 {
+            *self.animating = true;
+        }
+        fade.opacity
+    }
+
     /// Places each of the symbol's anchors that fits, returning the bounds of those placed.
     fn place(
         &mut self,
@@ -596,6 +665,11 @@ impl Placer<'_> {
         } else {
             symbol.anchors.clone()
         };
+        let line_screen = symbol
+            .line
+            .as_deref()
+            .filter(|_| symbol.along_line)
+            .map(|points| ScreenLine::new(self.view, tile, points));
         for anchor in &anchors {
             let Some(screen) =
                 self.view
@@ -610,21 +684,19 @@ impl Placer<'_> {
             {
                 continue;
             }
-            let key = label_key(symbol, tile, anchor.point);
-            let line_screen = if symbol.along_line {
-                symbol.line.as_ref().and_then(|line| {
-                    line.iter()
-                        .map(|p| self.view.tile_point_to_screen(tile, *p, f64::from(EXTENT)))
-                        .collect::<Option<Vec<DVec2>>>()
+            let at = world_point(tile, anchor.point);
+            if self.claimed_by_another_zoom(tile.id.z, at) {
+                continue;
+            }
+            let key = label_key(props.layer_key, symbol);
+            let line_angle = line_screen
+                .as_ref()
+                .and_then(|line| {
+                    let a = line.at(anchor.segment)?;
+                    let b = line.at((anchor.segment + 1).min(line.len() - 1))?;
+                    Some((b - a).y.atan2((b - a).x))
                 })
-            } else {
-                None
-            };
-            let line_angle = line_screen.as_ref().map_or(0.0, |line| {
-                let a = line[anchor.segment];
-                let b = line[(anchor.segment + 1).min(line.len() - 1)];
-                (b - a).y.atan2((b - a).x)
-            });
+                .unwrap_or(0.0);
 
             // Text quads and collision boxes.
             let mut text_quads: Vec<([DVec2; 4], [f32; 4])> = Vec::new();
@@ -757,6 +829,13 @@ impl Placer<'_> {
             if !place_text && !place_icon {
                 continue;
             }
+            // Last, since the ground's march toward the camera costs more than the checks above.
+            if self
+                .view
+                .tile_point_hidden(tile, anchor.point, f64::from(EXTENT))
+            {
+                continue;
+            }
             if place_text && !props.text_ignore {
                 for b in &text_boxes {
                     self.grid.insert(*b);
@@ -769,16 +848,7 @@ impl Placer<'_> {
                 self.grid.insert(b);
             }
 
-            let fade = self.fades.entry(key).or_insert(Fade {
-                opacity: 0.0,
-                seen: 0,
-            });
-            fade.opacity = (fade.opacity + self.dt / FADE_SECONDS).min(1.0);
-            fade.seen = self.frame;
-            if fade.opacity < 1.0 {
-                *self.animating = true;
-            }
-            let opacity = fade.opacity;
+            let opacity = self.fade_in(key, at);
 
             let mut bounds: Option<[f32; 4]> = None;
             if place_icon && let Some((corners, uv, image)) = icon_quad {
@@ -828,13 +898,13 @@ impl Placer<'_> {
         &mut self,
         shaping: &Shaping,
         font_scale: f32,
-        line: &[DVec2],
+        line: &ScreenLine,
         segment: usize,
         anchor: DVec2,
         max_angle: f64,
     ) -> Option<(Vec<([DVec2; 4], [f32; 4])>, Vec<[f32; 4]>)> {
-        let a = line[segment];
-        let b = line[(segment + 1).min(line.len() - 1)];
+        let a = line.at(segment)?;
+        let b = line.at((segment + 1).min(line.len() - 1))?;
         let flip = (b - a).x < 0.0;
         let scale = f64::from(font_scale);
         let mut quads = Vec::new();
@@ -895,19 +965,72 @@ impl Placer<'_> {
     }
 }
 
+/// A line's points, each `None` where it does not reach the screen.
+trait Line {
+    fn len(&self) -> usize;
+    fn at(&self, index: usize) -> Option<DVec2>;
+}
+
+impl Line for [DVec2] {
+    fn len(&self) -> usize {
+        <[DVec2]>::len(self)
+    }
+
+    fn at(&self, index: usize) -> Option<DVec2> {
+        Some(self[index])
+    }
+}
+
+/// A tile's line on screen, each point projected the first time a label reads it.
+struct ScreenLine<'a> {
+    view: &'a View,
+    tile: PlacedTile,
+    points: &'a [[f32; 2]],
+    screen: RefCell<Vec<Option<Option<DVec2>>>>,
+}
+
+impl<'a> ScreenLine<'a> {
+    fn new(view: &'a View, tile: PlacedTile, points: &'a [[f32; 2]]) -> Self {
+        ScreenLine {
+            view,
+            tile,
+            points,
+            screen: RefCell::new(vec![None; points.len()]),
+        }
+    }
+}
+
+impl Line for ScreenLine<'_> {
+    fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    fn at(&self, index: usize) -> Option<DVec2> {
+        *self.screen.borrow_mut()[index].get_or_insert_with(|| {
+            self.view
+                .tile_point_to_screen(self.tile, self.points[index], f64::from(EXTENT))
+        })
+    }
+}
+
 /// The point `distance` along `line` from `anchor`, which lies on `line[segment]..line[segment + 1]`,
 /// and the direction of the segment it lands on.
-fn walk(line: &[DVec2], segment: usize, anchor: DVec2, distance: f64) -> Option<(DVec2, f64)> {
+fn walk<L: Line + ?Sized>(
+    line: &L,
+    segment: usize,
+    anchor: DVec2,
+    distance: f64,
+) -> Option<(DVec2, f64)> {
     let direction = |a: DVec2, b: DVec2| (b - a).y.atan2((b - a).x);
     let mut remaining = distance.abs();
     let mut current = anchor;
     if distance >= 0.0 {
         let mut next = segment + 1;
         while next < line.len() {
-            let to = line[next];
+            let to = line.at(next)?;
             let length = (to - current).length();
             if remaining <= length {
-                let from = line[next - 1];
+                let from = line.at(next - 1)?;
                 let k = if length > 0.0 {
                     remaining / length
                 } else {
@@ -923,10 +1046,10 @@ fn walk(line: &[DVec2], segment: usize, anchor: DVec2, distance: f64) -> Option<
     } else {
         let mut previous = segment as isize;
         while previous >= 0 {
-            let to = line[previous as usize];
+            let to = line.at(previous as usize)?;
             let length = (to - current).length();
             if remaining <= length {
-                let after = line[(previous as usize + 1).min(line.len() - 1)];
+                let after = line.at((previous as usize + 1).min(line.len() - 1))?;
                 let k = if length > 0.0 {
                     remaining / length
                 } else {
@@ -942,24 +1065,55 @@ fn walk(line: &[DVec2], segment: usize, anchor: DVec2, distance: f64) -> Option<
     }
 }
 
-fn label_key(symbol: &SymbolFeature, tile: PlacedTile, point: [f32; 2]) -> u64 {
+fn label_key(layer_key: u64, symbol: &SymbolFeature) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    symbol.layer.hash(&mut hasher);
+    layer_key.hash(&mut hasher);
     symbol.text.hash(&mut hasher);
     symbol.icon.hash(&mut hasher);
-    let n = f64::from(1u32 << tile.id.z);
-    let x =
-        (f64::from(tile.id.x) + f64::from(tile.wrap) * n + f64::from(point[0]) / f64::from(EXTENT))
-            / n;
-    let y = (f64::from(tile.id.y) + f64::from(point[1]) / f64::from(EXTENT)) / n;
-    ((x * 1e6).round() as i64).hash(&mut hasher);
-    ((y * 1e6).round() as i64).hash(&mut hasher);
     hasher.finish()
+}
+
+/// The tile of zoom `z` that holds the world point `at`.
+fn tile_at(z: u8, at: DVec2) -> PlacedTile {
+    let n = 1i64 << z;
+    let (x, y) = (
+        (at.x * n as f64).floor() as i64,
+        (at.y * n as f64).floor() as i64,
+    );
+    PlacedTile {
+        id: TileId {
+            z,
+            x: x.rem_euclid(n) as u32,
+            y: y.clamp(0, n - 1) as u32,
+        },
+        wrap: x.div_euclid(n) as i32,
+    }
+}
+
+fn world_point(tile: PlacedTile, point: [f32; 2]) -> DVec2 {
+    let n = f64::from(1u32 << tile.id.z);
+    DVec2::new(
+        (f64::from(tile.id.x) + f64::from(tile.wrap) * n + f64::from(point[0]) / f64::from(EXTENT))
+            / n,
+        (f64::from(tile.id.y) + f64::from(point[1]) / f64::from(EXTENT)) / n,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_point_finds_the_tile_of_another_zoom_that_holds_it() {
+        let child = PlacedTile {
+            id: TileId { z: 3, x: 7, y: 2 },
+            wrap: -1,
+        };
+        let at = world_point(child, [100.0, 4000.0]);
+        assert_eq!(tile_at(3, at), child);
+        let parent = tile_at(2, at);
+        assert_eq!((parent.id.x, parent.id.y, parent.wrap), (3, 1, -1));
+    }
 
     #[test]
     fn walks_along_a_polyline() {
@@ -969,14 +1123,14 @@ mod tests {
             DVec2::new(10.0, 10.0),
         ];
         let anchor = DVec2::new(5.0, 0.0);
-        let (p, angle) = walk(&line, 0, anchor, 8.0).unwrap();
+        let (p, angle) = walk(&line[..], 0, anchor, 8.0).unwrap();
         assert!((p - DVec2::new(10.0, 3.0)).length() < 1e-9);
         assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
-        let (p, angle) = walk(&line, 0, anchor, -4.0).unwrap();
+        let (p, angle) = walk(&line[..], 0, anchor, -4.0).unwrap();
         assert!((p - DVec2::new(1.0, 0.0)).length() < 1e-9);
         assert!(angle.abs() < 1e-9);
-        assert!(walk(&line, 0, anchor, 30.0).is_none());
-        assert!(walk(&line, 0, anchor, -6.0).is_none());
+        assert!(walk(&line[..], 0, anchor, 30.0).is_none());
+        assert!(walk(&line[..], 0, anchor, -6.0).is_none());
     }
 
     #[test]
