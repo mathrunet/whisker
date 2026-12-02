@@ -2013,6 +2013,50 @@ mod tests {
     }
 
     #[test]
+    fn visible_changes_and_deleted_nodes_drop_held_back_values() {
+        let (mut scene, mut renderer, root, child) = initialized_scene();
+        scene
+            .set_transform(child, translate(0.0, 0.0))
+            .expect("start");
+        scene.set_opacity(child, 0.5).expect("start opacity");
+        present_and_accept(&mut scene, &mut renderer);
+
+        scene
+            .set_transform(child, translate(0.0, 0.1))
+            .expect("drift");
+        scene
+            .set_transform(child, translate(0.0, 5.0))
+            .expect("jump");
+        assert!(!scene.has_deferred_presentation());
+        scene.set_opacity(child, 0.5005).expect("fade");
+        scene.set_opacity(child, 0.9).expect("visible fade");
+        assert!(!scene.has_deferred_presentation());
+        present_and_accept(&mut scene, &mut renderer);
+
+        scene
+            .set_transform(child, translate(0.0, 5.1))
+            .expect("drift");
+        scene.set_opacity(child, 0.2).expect("visible fade");
+        assert!(scene.has_deferred_presentation());
+        let packet = present_and_accept(&mut scene, &mut renderer);
+        assert_eq!(
+            packet.operations,
+            vec![Operation::SetOpacity {
+                node: child,
+                opacity: 0.2
+            }]
+        );
+        scene.delete_node(child).expect("delete");
+        let packet = present_and_accept(&mut scene, &mut renderer);
+        assert_eq!(
+            packet.operations,
+            vec![Operation::DeleteNode { node: child }]
+        );
+        assert!(!scene.has_deferred_presentation());
+        assert!(scene.node(root).expect("root").children().is_empty());
+    }
+
+    #[test]
     fn releasing_every_capture_reports_each_released_pointer() {
         let (mut scene, mut renderer, root, child) = initialized_scene();
         scene

@@ -1680,6 +1680,25 @@ mod tests {
     }
 
     #[test]
+    fn held_back_sub_pixel_changes_keep_the_surface_pending() {
+        let mut surface = SurfaceEngine::new(surface_id());
+        let root = surface
+            .create_node(element_type(), sized(10.0, 10.0))
+            .unwrap();
+        surface.set_opacity(root, 0.5).unwrap();
+        surface
+            .compute_layout(root, LayoutSize::new(10.0, 10.0), &mut zero_measure)
+            .unwrap();
+        let mut renderer = RecordingRenderer::new(surface_id());
+        present_and_accept(&mut surface, &mut renderer, 1);
+        assert!(!surface.has_deferred_presentation());
+
+        surface.set_opacity(root, 0.5005).unwrap();
+        assert!(surface.has_deferred_presentation());
+        assert!(surface.has_pending_work());
+    }
+
+    #[test]
     fn layout_snapshot_projects_only_changed_geometry_into_frames() {
         let mut surface = SurfaceEngine::new(surface_id());
         assert_eq!(surface.surface(), surface_id());
