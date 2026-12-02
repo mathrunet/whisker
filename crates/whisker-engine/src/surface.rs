@@ -2180,8 +2180,10 @@ mod tests {
         );
         let pointer = PointerId::new(1).unwrap();
         assert_eq!(surface.pointer_capture_target(pointer), None);
+        assert!(!surface.has_pointer_captures());
         surface.set_pointer_capture(root, pointer).unwrap();
         assert_eq!(surface.pointer_capture_target(pointer), Some(root));
+        assert!(surface.has_pointer_captures());
         assert_eq!(
             surface.set_pointer_capture(missing, pointer),
             Err(SurfaceError::Scene(SceneError::UnknownNode {

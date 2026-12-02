@@ -2066,10 +2066,12 @@ mod tests {
             .set_pointer_capture(child, pointer(2))
             .expect("capture second");
         present_and_accept(&mut scene, &mut renderer);
+        assert!(scene.has_pointer_captures());
 
         scene.release_pointer_captures().expect("release all");
         assert_eq!(scene.pointer_capture_target(pointer(1)), None);
         assert_eq!(scene.pointer_capture_target(pointer(2)), None);
+        assert!(!scene.has_pointer_captures());
         let packet = present_and_accept(&mut scene, &mut renderer);
         assert_eq!(
             packet.operations,
