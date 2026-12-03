@@ -341,10 +341,10 @@ public final class BuiltInElementModule: Module {
                 Prop(
                     "show-scroll-indicator",
                     clear: { (view: WhiskerScrollContainerView) in
-                        view.setScrollIndicatorVisible(true)
+                        view.setScrollIndicatorVisible(false)
                     }
                 ) { (view: WhiskerScrollContainerView, value: WhiskerValue) in
-                    view.setScrollIndicatorVisible(value.asBool ?? true)
+                    view.setScrollIndicatorVisible(value.asBool ?? false)
                 }
                 Prop(
                     "enable-refresh",

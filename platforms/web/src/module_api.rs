@@ -299,6 +299,15 @@ impl WhiskerModule for BuiltInElementModule {
             document.create_element("div")
         }
 
+        fn scroll_div(
+            document: &web_sys::Document,
+            events: WebEventEmitter,
+        ) -> Result<web_sys::Element, wasm_bindgen::JsValue> {
+            let element = div(document, events)?;
+            set_scroll_indicator_visible(&element, &WhiskerValue::Bool(false))?;
+            Ok(element)
+        }
+
         fn set_scroll_orientation(
             element: &web_sys::Element,
             value: &WhiskerValue,
@@ -533,7 +542,7 @@ impl WhiskerModule for BuiltInElementModule {
             .view(WebViewDefinition::new("whisker.ui/View", div, Clone::clone))
             .view(crate::text_element::definition())
             .view(
-                WebViewDefinition::new("whisker.ui/ScrollView", div, Clone::clone)
+                WebViewDefinition::new("whisker.ui/ScrollView", scroll_div, Clone::clone)
                     .scroll_container()
                     .prop(
                         "scroll-orientation",
@@ -573,7 +582,7 @@ impl WhiskerModule for BuiltInElementModule {
                     .prop(
                         "show-scroll-indicator",
                         |element, value| set_scroll_indicator_visible(element, value),
-                        |element| set_scroll_indicator_visible(element, &WhiskerValue::Bool(true)),
+                        |element| set_scroll_indicator_visible(element, &WhiskerValue::Bool(false)),
                     )
                     // Browsers have no native pull-to-refresh for an element.
                     .prop("enable-refresh", |_, _| Ok(()), |_| Ok(()))

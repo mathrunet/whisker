@@ -30,7 +30,7 @@ pub const SCROLL_SNAP_STOP_PROPERTY: PropertyId =
 pub const SCROLL_ENABLED_PROPERTY: PropertyId =
     PropertyId::new(4).expect("the standard scroll enabled property ID is non-zero");
 /// Stable property ID controlling whether the ScrollView shows its native
-/// scroll indicator.
+/// scroll indicator; Hosts hide it when the property is absent.
 pub const SHOW_SCROLL_INDICATOR_PROPERTY: PropertyId =
     PropertyId::new(5).expect("the standard show scroll indicator property ID is non-zero");
 /// Stable property ID enabling the Host's native pull-to-refresh control.

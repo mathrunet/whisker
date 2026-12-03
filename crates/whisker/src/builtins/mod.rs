@@ -596,7 +596,7 @@ impl ScrollView {
         self
     }
 
-    /// Shows or hides the platform scroll indicator (shown by default).
+    /// Shows or hides the platform scroll indicator (hidden by default).
     pub fn show_scroll_indicator<V>(self, v: V) -> Self
     where
         V: ::std::convert::Into<Signal<bool>>,

@@ -284,6 +284,7 @@ public class WhiskerScrollContainerView(context: Context) : FrameLayout(context)
         horizontalScroller.isFillViewport = true
         verticalScroller.clipToPadding = false
         horizontalScroller.clipToPadding = false
+        setScrollIndicatorVisible(false)
         refreshLayout.isEnabled = false
         // Nested scrolling would chain an inner refreshable list into outer scrollers.
         refreshLayout.isNestedScrollingEnabled = false

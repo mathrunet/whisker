@@ -26,7 +26,7 @@ public final class WhiskerScrollContainerView: NSScrollView, WhiskerEventSource 
     private var previousChildExtent = CGRect.null
     private var horizontal = false
     private var chromeVisible = true
-    private var indicatorEnabled = true
+    private var indicatorEnabled = false
     private var snapFactor: CGFloat?
     private var snapOffset: CGFloat = 0
     private var snapStopAlways = false

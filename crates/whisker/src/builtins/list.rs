@@ -140,6 +140,15 @@ impl<EachF, KeyF, ChildF, RefF, InitialF> List<EachF, KeyF, ChildF, RefF, Initia
         self
     }
 
+    /// Shows or hides the platform scroll indicator (hidden by default).
+    pub fn show_scroll_indicator<V>(self, value: V) -> Self
+    where
+        V: ::std::convert::Into<Signal<bool>>,
+    {
+        apply_attr_bool(self.handle, "show-scroll-indicator", value);
+        self
+    }
+
     /// Logical-pixel distance from the start edge at which
     /// `on_start_reached` becomes active.
     pub fn start_reached_threshold(mut self, value: f32) -> Self {

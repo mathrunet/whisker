@@ -25,7 +25,7 @@ public final class WhiskerScrollContainerView: UIScrollView, UIScrollViewDelegat
     private var previousChildExtent = CGRect.null
     private var horizontal = false
     private var chromeVisible = true
-    private var indicatorEnabled = true
+    private var indicatorEnabled = false
     private var snapFactor: CGFloat?
     private var snapOffset: CGFloat = 0
     private var snapStopAlways = false
@@ -57,6 +57,7 @@ public final class WhiskerScrollContainerView: UIScrollView, UIScrollViewDelegat
         // and make the Host disagree with Rust about every child coordinate.
         contentInsetAdjustmentBehavior = .never
         automaticallyAdjustsScrollIndicatorInsets = false
+        updateIndicatorVisibility()
         addSubview(contentView)
         delegate = self
         panGestureRecognizer.addTarget(self, action: #selector(panStateChanged))
