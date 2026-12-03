@@ -991,6 +991,7 @@ final class HostConformanceTests: XCTestCase {
         let scrollView = try XCTUnwrap(mounted.view as? WhiskerScrollContainerView)
         let node = WhiskerNodeView(element: registration.name)
         node.mountedElement = mounted
+        scrollView.setScrollIndicatorVisible(true)
 
         node.setWhiskerVisibility(false)
 
@@ -1001,6 +1002,16 @@ final class HostConformanceTests: XCTestCase {
         scrollView.setScrollOrientation("horizontal")
         node.setWhiskerVisibility(true)
         XCTAssertTrue(scrollView.showsHorizontalScrollIndicator)
+        XCTAssertFalse(scrollView.showsVerticalScrollIndicator)
+    }
+
+    func testScrollIndicatorIsHiddenByDefault() {
+        let scrollView = WhiskerScrollContainerView(frame: .zero)
+        XCTAssertFalse(scrollView.showsHorizontalScrollIndicator)
+        XCTAssertFalse(scrollView.showsVerticalScrollIndicator)
+
+        scrollView.setScrollOrientation("horizontal")
+        XCTAssertFalse(scrollView.showsHorizontalScrollIndicator)
         XCTAssertFalse(scrollView.showsVerticalScrollIndicator)
     }
 

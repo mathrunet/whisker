@@ -443,6 +443,7 @@ fn refresh_props_route_to_the_scroll_view_element() {
             List(
                 refreshing: false,
                 on_refresh: || {},
+                show_scroll_indicator: true,
                 each: || vec![1_u32],
                 key: |row: &u32| *row,
                 children: |_row: ReadSignal<u32>| render! { View {} },
@@ -451,6 +452,7 @@ fn refresh_props_route_to_the_scroll_view_element() {
         let ops = log.borrow();
         assert!(has(&ops, "enable-refresh", "true"), "got {ops:?}");
         assert!(has(&ops, "refreshing", "false"), "got {ops:?}");
+        assert!(has(&ops, "show-scroll-indicator", "true"), "got {ops:?}");
         assert!(listens(&ops), "got {ops:?}");
     });
 }
