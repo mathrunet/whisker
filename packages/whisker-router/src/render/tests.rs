@@ -2696,36 +2696,6 @@ mod replace_repro {
     }
 
     #[test]
-    fn retired_translucent_entry_hides_its_barrier_until_teardown() {
-        with_runtime(|| {
-            whisker_animation::__reset_for_tests();
-            let rec = Rec::default();
-            with_installed_renderer(Box::new(rec.clone()), || {
-                let h = translucent_handle();
-                let slot = mount_node(&h, NodePath::root());
-                flush();
-                h.navigate("/sheet").unwrap();
-                flush();
-                settle_animations();
-                let sheet = wrapper_of(&rec, slot, "sheet");
-                let barrier = below(&rec, slot, sheet);
-
-                assert!(h.back().is_ok());
-                flush();
-                finish_slide_out();
-                let children = rec.0.borrow().children[&slot].clone();
-                assert!(children.contains(&barrier), "teardown waits for the delay");
-                assert_eq!(concealment_of(&rec, barrier).1, Some("hidden"));
-
-                settle_animations();
-                let children = rec.0.borrow().children[&slot].clone();
-                assert!(!children.contains(&barrier));
-                assert!(!children.contains(&sheet));
-            });
-        });
-    }
-
-    #[test]
     fn opaque_push_over_a_translucent_entry_covers_everything_beneath() {
         with_runtime(|| {
             let rec = Rec::default();

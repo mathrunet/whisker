@@ -329,8 +329,8 @@ struct StackWrapper {
 const TEARDOWN_DELAY_MS: u32 = 150;
 
 struct Retired {
-    barrier: Option<Element>,
     wrapper: Element,
+    barrier: Option<Element>,
     owner: Owner,
 }
 
@@ -348,18 +348,17 @@ struct Retirement {
 impl Retirement {
     fn retire(
         &self,
-        barrier: Option<Element>,
         wrapper: Element,
+        barrier: Option<Element>,
         owner: Owner,
         content_owner: Owner,
         covered: whisker::RwSignal<bool>,
     ) {
         content_owner.pause();
-        // `covered` hides the barrier along with the wrapper until teardown.
         covered.set(true);
         self.entries.borrow_mut().push(Retired {
-            barrier,
             wrapper,
+            barrier,
             owner,
         });
         self.arm();
@@ -676,8 +675,8 @@ fn reconcile_stack(
                     *done.borrow_mut() = true;
                     if finished {
                         retirement.retire(
-                            old_barrier,
                             old_wrapper,
+                            old_barrier,
                             old_owner,
                             old_content,
                             old_covered,
@@ -867,23 +866,22 @@ fn run_pop(
     let popped_wrapper = popped.wrapper;
     let popped_barrier = popped.barrier;
     let popped_owner = popped.owner;
-    let live = live.clone();
     let popped_content = popped.content_owner;
     let popped_covered = popped.covered;
     // A card popped before its push began was never on screen, so no transition precedes its teardown.
     let slides_out = drive.value().get_untracked() > 0.0;
     let retirement = retirement.clone();
+    let live = live.clone();
     let done = Rc::new(RefCell::new(false));
     drive.on_finish(move |finished| {
         if !finished || *done.borrow() {
             return;
         }
         *done.borrow_mut() = true;
-        // Unmount the popped entry (ONLY here — never mid-animation).
         if slides_out {
             retirement.retire(
-                popped_barrier,
                 popped_wrapper,
+                popped_barrier,
                 popped_owner,
                 popped_content,
                 popped_covered,
